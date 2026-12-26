@@ -20,7 +20,8 @@ use crate::hotplug::HotplugWatcher;
 use crate::session::RunIntent;
 
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
-const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Interval of the device and engine checks, which also refresh the status.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 pub fn run_gui() -> Result<()> {
     let options = eframe::NativeOptions {
@@ -529,14 +530,22 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Everything that must keep working without a visible window. eframe
+    /// calls `ui` only while the window is shown, but `logic` always; the
+    /// repaint request belongs here for the same reason.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.reap_stopped_engines();
+        // Before the device changes: never reconcile targets of a dead engine.
+        self.poll_engine_health();
         let notified = self.watcher.as_ref().is_some_and(|w| w.take_changes());
         if notified || self.device_change_pending {
             self.reconcile_after_device_change();
         }
-        self.poll_engine_health();
+        self.save_if_due(false);
+        ctx.request_repaint_after(POLL_INTERVAL);
+    }
 
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Audio Multiplexer");
@@ -594,10 +603,6 @@ impl eframe::App for App {
                 self.targets_section(ui);
             });
         });
-
-        self.save_if_due(false);
-        // Keep status lines and hotplug polling fresh.
-        ui.ctx().request_repaint_after(REPAINT_INTERVAL);
     }
 }
 
