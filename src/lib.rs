@@ -23,6 +23,8 @@ pub mod gui;
 #[cfg(windows)]
 pub mod hotplug;
 #[cfg(windows)]
+pub mod instance;
+#[cfg(windows)]
 pub mod render;
 #[cfg(windows)]
 pub mod tone;

@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use audio_multiplexer::devices::{self, DeviceInfo};
+use audio_multiplexer::instance::RunningMarker;
 use audio_multiplexer::{capture, com, config, engine};
 use clap::{Parser, Subcommand};
 
@@ -83,6 +84,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let _running = RunningMarker::new()?;
     match cli.command {
         Command::List => cmd_list(),
         Command::Record {

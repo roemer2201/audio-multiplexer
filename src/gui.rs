@@ -18,6 +18,7 @@ use crate::config::{self, Config, TargetConfig};
 use crate::devices::{self, DeviceInfo};
 use crate::engine::{self, EngineHandle, EngineState, Target, Volume};
 use crate::hotplug::HotplugWatcher;
+use crate::instance::GuiInstance;
 use crate::recovery::Retry;
 use crate::session::RunIntent;
 
@@ -25,7 +26,7 @@ const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// Interval of the device and engine checks, which also refresh the status.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-pub fn run_gui() -> Result<()> {
+pub fn run_gui(mut instance: GuiInstance) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([560.0, 560.0])
@@ -35,7 +36,11 @@ pub fn run_gui() -> Result<()> {
     eframe::run_native(
         "Audio Multiplexer",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()) as Box<dyn eframe::App>)),
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            instance.on_show_request(move || show_window(&ctx));
+            Ok(Box::new(App::new(instance)) as Box<dyn eframe::App>)
+        }),
     )
     .map_err(|e| anyhow!("GUI failed: {e}"))
 }
@@ -50,6 +55,15 @@ pub fn show_error(message: &str) {
             MB_OK | MB_ICONERROR,
         );
     }
+}
+
+/// Restores the window and brings it to the front. Callable from any thread.
+fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd_to(
+        egui::ViewportId::ROOT,
+        egui::ViewportCommand::Minimized(false),
+    );
+    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
 }
 
 /// Suffix for an error message while a restart is scheduled.
@@ -107,6 +121,8 @@ impl RunningEngine {
 }
 
 struct App {
+    /// Released after `drop` has stopped the engine.
+    _instance: GuiInstance,
     /// Keeps COM alive on the UI thread for enumeration and the watcher.
     _com: Option<ComGuard>,
     devices: Vec<DeviceInfo>,
@@ -129,7 +145,7 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(instance: GuiInstance) -> Self {
         let mut last_error = None;
         let com = match ComGuard::new() {
             Ok(guard) => Some(guard),
@@ -150,6 +166,7 @@ impl App {
             }
         };
         let mut app = Self {
+            _instance: instance,
             _com: com,
             devices: Vec::new(),
             config,

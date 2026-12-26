@@ -26,6 +26,10 @@ AppVersion={#AppVersion}
 AppPublisher=roemer2201
 AppPublisherURL=https://github.com/roemer2201/audio-multiplexer
 AppSupportURL=https://github.com/roemer2201/audio-multiplexer/issues
+; Held by every running process (RUNNING_MUTEX in src/instance.rs). Without
+; it Uninstall reports success, but leaves the running executable behind.
+; Silent runs stop with a nonzero exit code while the application is running.
+AppMutex=audio-multiplexer-running
 DefaultDirName={autopf}\audio-multiplexer
 DefaultGroupName=audio-multiplexer
 DisableProgramGroupPage=yes
