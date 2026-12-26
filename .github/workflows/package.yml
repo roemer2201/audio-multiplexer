@@ -21,7 +21,7 @@ jobs:
     name: portable zip and installer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install stable Rust toolchain
         run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
@@ -130,7 +130,7 @@ jobs:
             throw "Uninstall left files behind: $((Get-ChildItem -Recurse $app).Name -join ', ')"
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: packages
           path: |
