@@ -26,7 +26,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/audio-multiplexer.exe dist/
+          Copy-Item target/release/audio-multiplexer.exe,target/release/audio-multiplexer-cli.exe dist/
           Copy-Item README.md,LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath "audio-multiplexer-${{ github.ref_name }}-windows-x64.zip"
       - name: Build installer (Inno Setup, preinstalled on windows-latest)

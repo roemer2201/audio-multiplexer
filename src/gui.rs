@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use eframe::egui;
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::{HSTRING, w};
 
 use crate::com::ComGuard;
 use crate::config::{self, Config, TargetConfig};
@@ -33,6 +35,18 @@ pub fn run_gui() -> Result<()> {
         Box::new(|_cc| Ok(Box::new(App::new()) as Box<dyn eframe::App>)),
     )
     .map_err(|e| anyhow!("GUI failed: {e}"))
+}
+
+/// Reports a fatal startup error; the windowed executable has no stderr.
+pub fn show_error(message: &str) {
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("Audio Multiplexer"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 struct RunningEngine {

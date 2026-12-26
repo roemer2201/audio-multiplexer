@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 description = "Plays Windows system audio on multiple output devices simultaneously and in sync"
 repository = "https://github.com/roemer2201/audio-multiplexer"
+default-run = "audio-multiplexer"
 
 [dependencies]
 anyhow = "1.0"
@@ -33,5 +34,6 @@ features = [
     "Win32_System_Performance",
     "Win32_Security",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
     "Win32_Devices_FunctionDiscovery",
 ]

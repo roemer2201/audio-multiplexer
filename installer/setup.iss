@@ -3,7 +3,8 @@
 ; Compiled by the release workflow on windows-latest, where Inno Setup 6
 ; is preinstalled (see .github/workflows/release.yml):
 ;   ISCC.exe /DAppVersion=<x.y.z> installer\setup.iss
-; Expects the release binary at ..\target\release\audio-multiplexer.exe.
+; Expects both release binaries (graphical and command line) in
+; ..\target\release.
 ;
 ; The installer is per-user (no administrator rights, installs below
 ; %LOCALAPPDATA%\Programs), which also keeps unsigned-binary friction low.
@@ -49,6 +50,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
 
 [Files]
 Source: "..\target\release\audio-multiplexer.exe"; DestDir: "{app}"; \
+    Flags: ignoreversion
+Source: "..\target\release\audio-multiplexer-cli.exe"; DestDir: "{app}"; \
     Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
