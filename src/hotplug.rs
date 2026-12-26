@@ -8,10 +8,11 @@
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::{PCWSTR, Result, implement};
@@ -49,8 +50,12 @@ impl IMMNotificationClient_Impl for NotificationClient_Impl {
         Ok(())
     }
 
-    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> Result<()> {
-        // Property changes (e.g. renames) do not affect the device set.
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, key: &PROPERTYKEY) -> Result<()> {
+        // A new format invalidates running streams and changes the mix rate.
+        // The many other properties do not matter here.
+        if *key == PKEY_AudioEngine_DeviceFormat || *key == PKEY_Device_FriendlyName {
+            self.notify();
+        }
         Ok(())
     }
 }
@@ -77,8 +82,8 @@ impl HotplugWatcher {
         })
     }
 
-    /// Drains pending notifications; true if the device set may have changed
-    /// since the last poll.
+    /// Drains pending notifications; true if the devices or their formats may
+    /// have changed since the last poll.
     pub fn take_changes(&self) -> bool {
         let mut changed = false;
         while self.rx.try_recv().is_ok() {

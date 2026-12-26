@@ -4,6 +4,7 @@
 //! handle/volume interface; no audio calls happen on the UI thread. Config
 //! changes are saved to %APPDATA% with a short debounce.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,9 @@ use windows::core::{HSTRING, w};
 use crate::com::ComGuard;
 use crate::config::{self, Config, TargetConfig};
 use crate::devices::{self, DeviceInfo};
-use crate::engine::{self, EngineHandle, Target, Volume};
+use crate::engine::{self, EngineHandle, EngineState, Target, Volume};
 use crate::hotplug::HotplugWatcher;
+use crate::recovery::Retry;
 use crate::session::RunIntent;
 
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
@@ -50,6 +52,14 @@ pub fn show_error(message: &str) {
     }
 }
 
+/// Suffix for an error message while a restart is scheduled.
+fn next_attempt(retry: &Retry) -> String {
+    retry
+        .remaining(Instant::now())
+        .map(|wait| format!(" (next attempt in {} s)", wait.as_secs() + 1))
+        .unwrap_or_default()
+}
+
 struct RunningEngine {
     handle: EngineHandle,
     source_id: String,
@@ -72,6 +82,28 @@ impl RunningEngine {
             .position(|id| id == device_id)
             .map(|index| &self.handle.stats()[index])
     }
+
+    /// Updates the lookup tables after output workers were added or removed.
+    fn sync_targets(&mut self, targets: &[Target]) {
+        // An active output can be missing in `targets` while its device is
+        // gone, so keep the volumes known so far.
+        let mut known: HashMap<String, Arc<Volume>> = self
+            .target_ids
+            .drain(..)
+            .zip(self.volumes.drain(..))
+            .collect();
+        known.extend(
+            targets
+                .iter()
+                .map(|t| (t.id.clone(), Arc::clone(&t.volume))),
+        );
+        self.target_ids = self.handle.target_ids();
+        self.volumes = self
+            .target_ids
+            .iter()
+            .map(|id| Arc::clone(&known[id]))
+            .collect();
+    }
 }
 
 struct App {
@@ -82,13 +114,17 @@ struct App {
     dirty_since: Option<Instant>,
     engine: Option<RunningEngine>,
     run_intent: RunIntent,
+    /// Restart schedule while the engine should run but does not.
+    source_retry: Retry,
+    /// Restart schedules of the active outputs by device ID.
+    target_retries: HashMap<String, Retry>,
     retired_engines: Vec<EngineHandle>,
     watcher: Option<HotplugWatcher>,
     /// A device change whose re-enumeration failed; retried every frame,
     /// because the watcher notifications were already drained.
     device_change_pending: bool,
     last_error: Option<String>,
-    /// Set when the engine stopped on its own (source failed/removed).
+    /// Why the engine is currently not running although it should.
     engine_notice: Option<String>,
 }
 
@@ -120,6 +156,8 @@ impl App {
             dirty_since: None,
             engine: None,
             run_intent: RunIntent::default(),
+            source_retry: Retry::default(),
+            target_retries: HashMap::new(),
             retired_engines: Vec::new(),
             watcher,
             device_change_pending: false,
@@ -193,9 +231,8 @@ impl App {
         let source = match self.effective_source() {
             Some(device) => device.clone(),
             None => {
-                self.run_intent.stop();
-                self.last_error =
-                    Some("source device is not connected (or no default device)".to_string());
+                self.engine_notice =
+                    Some("waiting for the source device (not connected)".to_string());
                 return;
             }
         };
@@ -221,10 +258,7 @@ impl App {
                     volumes: targets.iter().map(|t| Arc::clone(&t.volume)).collect(),
                 });
             }
-            Err(err) => {
-                self.run_intent.stop();
-                self.last_error = Some(format!("engine start failed: {err:#}"));
-            }
+            Err(err) => self.last_error = Some(format!("engine start failed: {err:#}")),
         }
     }
 
@@ -258,6 +292,7 @@ impl App {
 
     fn request_start(&mut self) {
         self.run_intent.start();
+        self.source_retry = Retry::default();
         self.start_engine();
     }
 
@@ -288,20 +323,7 @@ impl App {
         if let Err(err) = running.handle.reconcile_targets(&targets) {
             self.last_error = Some(format!("target change failed: {err:#}"));
         }
-        running.target_ids = running.handle.target_ids();
-        running.volumes = running
-            .target_ids
-            .iter()
-            .map(|id| {
-                Arc::clone(
-                    &targets
-                        .iter()
-                        .find(|t| &t.id == id)
-                        .expect("active target configured")
-                        .volume,
-                )
-            })
-            .collect();
+        running.sync_targets(&targets);
         self.engine_notice = if running.target_ids.is_empty() {
             Some("waiting for configured target devices".to_string())
         } else {
@@ -318,9 +340,9 @@ impl App {
         let mut index = 0;
         while index < self.retired_engines.len() {
             if self.retired_engines[index].is_finished() {
-                if let Err(error) = self.retired_engines.swap_remove(index).stop() {
-                    self.engine_notice = Some(format!("engine stopped: {error:#}"));
-                }
+                // The outcome was reported when the engine failed. A late
+                // report could contradict an engine that recovered already.
+                let _ = self.retired_engines.swap_remove(index).stop();
             } else {
                 index += 1;
             }
@@ -355,20 +377,84 @@ impl App {
     }
 
     /// Detects an engine that stopped on its own (source failure/removal).
+    /// The run intent stays, so `retry_failed` starts it again.
     fn poll_engine_health(&mut self) {
-        let died = self
-            .engine
-            .as_ref()
-            .is_some_and(|running| !running.handle.is_running());
-        if died {
-            let error = self
-                .engine
-                .as_ref()
-                .and_then(|e| e.handle.failure())
-                .unwrap_or_else(|| "the source stopped".into());
-            self.run_intent.stop();
-            self.stop_engine();
-            self.engine_notice = Some(format!("engine stopped: {error}"));
+        let Some(running) = &self.engine else {
+            return;
+        };
+        if running.handle.is_running() {
+            return;
+        }
+        let error = running
+            .handle
+            .failure()
+            .unwrap_or_else(|| "the source stopped".into());
+        self.stop_engine();
+        self.engine_notice = Some(format!("source failed: {error}"));
+    }
+
+    /// Restarts a dead engine and failed outputs with growing delays until
+    /// they work again or the user presses Stop. Device notifications trigger
+    /// an immediate attempt through `reconcile_after_device_change`.
+    fn retry_failed(&mut self, now: Instant) {
+        let down = self.run_intent.requested() && self.engine.is_none();
+        if self.source_retry.poll(down, now) {
+            // The mix format may have changed, which often is the reason.
+            self.refresh_devices();
+            self.start_engine();
+        }
+
+        let Some(running) = &self.engine else {
+            self.target_retries.clear();
+            return;
+        };
+        self.target_retries
+            .retain(|id, _| running.target_ids.contains(id));
+        let mut due = Vec::new();
+        for (id, stats) in running.target_ids.iter().zip(running.handle.stats()) {
+            let retry = self.target_retries.entry(id.clone()).or_default();
+            if retry.poll(stats.state() == EngineState::Failed, now) {
+                due.push(id.clone());
+            }
+        }
+        if !due.is_empty() {
+            self.restart_targets(&due);
+        }
+    }
+
+    fn restart_targets(&mut self, ids: &[String]) {
+        let targets = self.configured_targets();
+        let Some(running) = &mut self.engine else {
+            return;
+        };
+        for target in targets.iter().filter(|t| ids.contains(&t.id)) {
+            if let Err(err) = running.handle.restart_target(target) {
+                self.last_error = Some(format!("target restart failed: {err:#}"));
+            }
+        }
+        running.sync_targets(&targets);
+    }
+
+    /// Short state for the header.
+    fn status(&self) -> &'static str {
+        if !self.run_intent.requested() {
+            return "stopped";
+        }
+        match &self.engine {
+            Some(running) if running.target_ids.is_empty() => "waiting for targets",
+            Some(running)
+                if running
+                    .handle
+                    .stats()
+                    .iter()
+                    .all(|s| s.state() == EngineState::Failed) =>
+            {
+                "reconnecting"
+            }
+            Some(_) => "running",
+            None if self.effective_source().is_none() => "waiting for source",
+            None if self.desired_target_ids().is_empty() => "waiting for targets",
+            None => "reconnecting",
         }
     }
 
@@ -523,7 +609,12 @@ impl App {
                 stats.overruns()
             ));
             if let Some(error) = stats.failure() {
-                ui.colored_label(egui::Color32::RED, error);
+                let next = self
+                    .target_retries
+                    .get(&device.id)
+                    .map(next_attempt)
+                    .unwrap_or_default();
+                ui.colored_label(egui::Color32::RED, format!("{error}{next}"));
             }
         }
     }
@@ -541,6 +632,7 @@ impl eframe::App for App {
         if notified || self.device_change_pending {
             self.reconcile_after_device_change();
         }
+        self.retry_failed(Instant::now());
         self.save_if_due(false);
         ctx.request_repaint_after(POLL_INTERVAL);
     }
@@ -554,16 +646,13 @@ impl eframe::App for App {
                         if ui.button("Stop").clicked() {
                             self.request_stop();
                         }
-                        let label = if self
-                            .engine
-                            .as_ref()
-                            .is_some_and(|r| !r.target_ids.is_empty())
-                        {
-                            "running"
+                        let status = self.status();
+                        let color = if status == "running" {
+                            egui::Color32::from_rgb(64, 160, 64)
                         } else {
-                            "waiting for targets"
+                            egui::Color32::from_rgb(200, 150, 60)
                         };
-                        ui.colored_label(egui::Color32::from_rgb(64, 160, 64), label);
+                        ui.colored_label(color, status);
                     } else {
                         if ui.button("Start").clicked() {
                             self.request_start();
@@ -585,7 +674,8 @@ impl eframe::App for App {
                     }
                 });
             }
-            if let Some(notice) = self.engine_notice.clone() {
+            if let Some(mut notice) = self.engine_notice.clone() {
+                notice += &next_attempt(&self.source_retry);
                 ui.horizontal(|ui| {
                     ui.colored_label(egui::Color32::from_rgb(200, 150, 60), &notice);
                     if ui.small_button("x").clicked() {

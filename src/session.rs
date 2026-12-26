@@ -1,4 +1,5 @@
-//! User run intent survives a temporary absence of all target devices.
+//! User run intent survives a temporary absence of the source or the targets.
+//! Only the user ends it; failed devices are retried (see recovery.rs).
 
 #[derive(Default)]
 pub struct RunIntent {
@@ -85,10 +86,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_source_never_resumes_and_source_failure_can_clear_intent() {
+    fn missing_source_waits_until_it_returns_or_the_user_stops() {
         let mut intent = RunIntent::default();
         intent.start();
         assert!(!intent.should_resume(false, 2));
+        assert!(intent.should_resume(true, 2));
         intent.stop();
         assert!(!intent.should_resume(true, 2));
     }

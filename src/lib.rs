@@ -4,6 +4,7 @@
 // Platform-independent core: builds and is tested without Windows as well.
 pub mod config;
 pub mod outcome;
+pub mod recovery;
 pub mod resample;
 pub mod ring;
 pub mod session;

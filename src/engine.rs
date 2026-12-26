@@ -245,18 +245,30 @@ impl EngineHandle {
                 .iter()
                 .find(|t| t.id == id)
                 .expect("desired target exists");
-            let (worker, stats) = spawn_renderer(
-                target,
-                self.source_rate,
-                &self.ring,
-                &self.sync,
-                &self.stop,
-                false,
-            )?;
-            self.renderers.push(worker);
-            self.stats.push(stats);
+            self.add_target(target)?;
         }
         self.reap_finished();
+        Ok(())
+    }
+
+    /// Replaces the worker of one target, for example to open a device again
+    /// after its stream was invalidated. Other outputs are not touched.
+    pub fn restart_target(&mut self, target: &Target) -> Result<()> {
+        self.remove_target(&target.id);
+        self.add_target(target)
+    }
+
+    fn add_target(&mut self, target: &Target) -> Result<()> {
+        let (worker, stats) = spawn_renderer(
+            target,
+            self.source_rate,
+            &self.ring,
+            &self.sync,
+            &self.stop,
+            false,
+        )?;
+        self.renderers.push(worker);
+        self.stats.push(stats);
         Ok(())
     }
 
@@ -769,6 +781,43 @@ mod tests {
             .threads
             .push(thread::spawn(|| panic!("outside boundary")));
         assert!(handle.stop().unwrap_err().to_string().contains("panicked"));
+    }
+
+    /// The replacement opens a device that does not exist and must report
+    /// that on its own statistics, while the other worker keeps its thread.
+    #[test]
+    fn restarting_a_failed_output_replaces_only_its_worker() {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let mut handle = idle_handle();
+        let targets = ["a", "b"].map(|id| Target {
+            id: id.into(),
+            name: id.into(),
+            volume: Volume::new(100),
+        });
+        for target in &targets {
+            let (worker, stats) = synthetic_renderer(target, &handle, &completed);
+            handle.renderers.push(worker);
+            handle.stats.push(stats);
+        }
+        let b_thread = handle.renderers[1].thread.thread().id();
+        let a_stats = Arc::clone(&handle.stats[0]);
+        a_stats.failure.record("device invalidated".into());
+        a_stats.set_state(EngineState::Failed);
+
+        handle.restart_target(&targets[0]).unwrap();
+
+        assert_eq!(handle.target_ids(), ["b", "a"]);
+        assert_eq!(handle.renderers[0].thread.thread().id(), b_thread);
+        let restarted = Arc::clone(&handle.stats[1]);
+        assert!(!Arc::ptr_eq(&restarted, &a_stats));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while restarted.state() != EngineState::Failed && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let error = restarted.failure().expect("the device does not exist");
+        assert_ne!(error, "device invalidated");
+        assert!(handle.is_running());
+        handle.stop().unwrap();
     }
 
     /// Exercise actual worker reconciliation with synthetic workers, so no
