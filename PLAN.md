@@ -71,11 +71,9 @@ Tasks:
 
 1. Open the selected endpoint in shared mode with
    `AUDCLNT_STREAMFLAGS_LOOPBACK`.
-2. Event-driven capture where supported; note: loopback capture
-   events require the documented workaround (a loopback client alone
-   does not get events; pair it with a render client on the same
-   device or poll). Validate against Microsoft's loopback docs during
-   implementation.
+2. Windows 10 1703 and later support event-driven loopback directly.
+   The implementation polls to bound stop latency even on an idle
+   endpoint. See [Loopback Recording](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording).
 3. Capture thread with `IAudioCaptureClient::GetBuffer`, handling
    `AUDCLNT_BUFFERFLAGS_SILENT` and discontinuity flags.
 4. `record` subcommand: capture N seconds into a WAV file (e.g. via

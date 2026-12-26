@@ -16,7 +16,7 @@ use crate::capture::{LoopbackCapture, POLL_INTERVAL};
 use crate::com::ComGuard;
 use crate::outcome::WorkerFailure;
 use crate::render::{self, RenderParams};
-use crate::ring::Ring;
+use crate::ring::{MAX_WRITE_FRAMES, Ring};
 use crate::session::TargetChanges;
 use crate::sync::SyncBudget;
 use crate::tone::{TONE_RATE, run_tone_source};
@@ -410,13 +410,16 @@ fn start_with_spawners(
         Source::Loopback { sample_rate, .. } => *sample_rate,
         Source::Tone => TONE_RATE,
     };
+    ensure!(source_rate > 0, "source sample rate must be positive");
+    ensure!(!targets.is_empty(), "at least one target is required");
+    let capacity = (source_rate as usize * RING_SECONDS).max(4 * MAX_WRITE_FRAMES);
     let mut handle = EngineHandle {
         stop: Arc::new(AtomicBool::new(false)),
         stats: Vec::new(),
         threads: Vec::new(),
         renderers: Vec::new(),
         retired: Vec::new(),
-        ring: Ring::new(source_rate as usize * RING_SECONDS),
+        ring: Ring::new(capacity),
         sync: SyncBudget::new(u64::from(source_rate) / TARGET_FILL_DIVISOR, targets.len()),
         source_rate,
         source_failure: Arc::new(WorkerFailure::default()),

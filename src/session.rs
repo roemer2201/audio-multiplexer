@@ -6,6 +6,14 @@ pub struct RunIntent {
     requested: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeviceChange {
+    Wait,
+    Start,
+    Restart,
+    ReconcileTargets,
+}
+
 /// A target-set change must never remove an unchanged healthy output.
 pub struct TargetChanges {
     pub remove: Vec<String>,
@@ -45,11 +53,48 @@ impl RunIntent {
     pub fn should_resume(&self, source_available: bool, connected_targets: usize) -> bool {
         self.requested && source_available && connected_targets > 0
     }
+
+    /// Re-evaluate the source before applying a target list derived from it.
+    /// Otherwise a former default can become a target of its own capture.
+    pub fn device_change(
+        &self,
+        capturing: Option<&str>,
+        selected: Option<&str>,
+        connected_targets: usize,
+    ) -> DeviceChange {
+        if !self.requested {
+            return DeviceChange::Wait;
+        }
+        match capturing {
+            Some(id) if Some(id) != selected => DeviceChange::Restart,
+            Some(_) => DeviceChange::ReconcileTargets,
+            None if self.should_resume(selected.is_some(), connected_targets) => {
+                DeviceChange::Start
+            }
+            None => DeviceChange::Wait,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshing_the_default_replaces_the_source_before_adding_targets() {
+        let mut intent = RunIntent::default();
+        let a = Some("old default");
+        let b = Some("new default");
+        assert_eq!(intent.device_change(None, b, 1), DeviceChange::Wait);
+        intent.start();
+        assert_eq!(intent.device_change(a, b, 1), DeviceChange::Restart);
+        assert_eq!(intent.device_change(a, None, 0), DeviceChange::Restart);
+        assert_eq!(
+            intent.device_change(b, b, 0),
+            DeviceChange::ReconcileTargets
+        );
+        assert_eq!(intent.device_change(None, b, 1), DeviceChange::Start);
+    }
 
     #[test]
     fn removing_and_rejoining_b_leaves_a_untouched() {

@@ -62,8 +62,21 @@ pub fn played_frames(
     clock_qpc_hns: u64,
     now_qpc_hns: u64,
 ) -> f64 {
-    let elapsed = now_qpc_hns.saturating_sub(clock_qpc_hns) as f64 / 10_000_000.0;
+    // At startup the device can still be at frame zero. A missing QPC
+    // timestamp must never be extrapolated from system boot: the renderer
+    // would permanently advance its submitted-frame counter by the uptime.
+    let elapsed = if position == 0 || clock_qpc_hns == 0 {
+        0.0
+    } else {
+        now_qpc_hns.saturating_sub(clock_qpc_hns) as f64 / 10_000_000.0
+    };
     (position as f64 / frequency as f64 + elapsed) * f64::from(rate)
+}
+
+/// Latching closer to the writer than one input block would immediately
+/// underrun and repeat the same seek forever on a deep output queue.
+pub fn latch_frames(target: u64, pending: f64, input_block: usize) -> u64 {
+    ((target as f64 - pending).ceil() as u64).max(input_block as u64)
 }
 
 /// Pending output in source-frame units, including resampler history.
@@ -85,6 +98,20 @@ mod tests {
     fn clock_units_and_qpc_are_converted_to_frames() {
         // A byte-based stereo f32 clock: 384 kB/s, 96000 bytes at 250 ms.
         assert_eq!(played_frames(96000, 384000, 48000, 100, 100100), 12480.0);
+    }
+
+    #[test]
+    fn startup_and_missing_clock_timestamps_do_not_add_system_uptime() {
+        let now = 86400 * 10_000_000;
+        assert_eq!(played_frames(0, 48000, 48000, now - 10000, now), 0.0);
+        assert_eq!(played_frames(480, 48000, 48000, 0, now), 480.0);
+    }
+
+    #[test]
+    fn rebuffering_always_keeps_enough_input_to_restart() {
+        assert_eq!(latch_frames(6000, 1240.5, 481), 4760);
+        assert_eq!(latch_frames(6000, 5600.0, 481), 481);
+        assert_eq!(latch_frames(6000, 6500.0, 481), 481);
     }
 
     #[test]

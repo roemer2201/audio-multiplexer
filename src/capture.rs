@@ -6,10 +6,9 @@
 //!
 //! Loopback specifics (see
 //! https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording):
-//! - A loopback capture client does not reliably signal event-driven buffer
-//!   availability on its own (the documented workaround is a parallel render
-//!   client), so this implementation polls with a short sleep instead. The
-//!   200 ms capture buffer makes the 5 ms poll interval uncritical.
+//! - Windows 10 1703 and later support event-driven loopback. We poll
+//!   every 5 ms against a 200 ms buffer to share the same bounded wait
+//!   for audio and stop requests even when the source is idle.
 //! - The audio engine only produces loopback packets while at least one
 //!   stream is playing on the endpoint; during silence no packets arrive and
 //!   the canonical timeline simply pauses. Downstream consumers must handle
@@ -26,6 +25,7 @@ use windows::Win32::Media::Audio::{
 
 use crate::com::ComGuard;
 use crate::devices::{self, MixFormat, StreamSampleKind};
+use crate::mix::StereoMix;
 
 /// Sleep between capture polls; small compared to the capture buffer.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -37,6 +37,7 @@ pub struct LoopbackCapture {
     handle: devices::ClientHandle,
     capture: IAudioCaptureClient,
     kind: StreamSampleKind,
+    mix: StereoMix,
     scratch: Vec<f32>,
     pub frames_captured: u64,
     pub discontinuities: u64,
@@ -54,6 +55,7 @@ impl LoopbackCapture {
                 handle.format
             )
         })?;
+        let mix = StereoMix::new(handle.format.channels, handle.format.channel_mask)?;
         unsafe {
             handle.client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -69,6 +71,7 @@ impl LoopbackCapture {
             handle,
             capture,
             kind,
+            mix,
             scratch: Vec::new(),
             frames_captured: 0,
             discontinuities: 0,
@@ -102,71 +105,43 @@ impl LoopbackCapture {
                 let mut flags: u32 = 0;
                 self.capture
                     .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                // AUDCLNT_S_BUFFER_EMPTY is a successful HRESULT. No
+                // packet was acquired and the data pointer may be null.
+                if frames == 0 {
+                    return Ok(());
+                }
                 if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
                     self.discontinuities += 1;
                 }
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                convert_to_stereo_f32(
-                    data,
-                    frames as usize,
-                    self.handle.format.channels as usize,
-                    self.kind,
-                    silent,
-                    &mut self.scratch,
-                );
+                self.scratch.clear();
+                self.scratch.reserve(frames as usize * 2);
+                if silent {
+                    self.scratch.resize(frames as usize * 2, 0.0);
+                } else {
+                    if data.is_null() {
+                        self.capture.ReleaseBuffer(frames)?;
+                        anyhow::bail!("missing data in a non-silent capture packet");
+                    }
+                    let len = frames as usize * usize::from(self.handle.format.channels);
+                    match self.kind {
+                        StreamSampleKind::Float32 => self.mix.convert(
+                            std::slice::from_raw_parts(data.cast::<f32>(), len),
+                            |sample| sample,
+                            &mut self.scratch,
+                        ),
+                        StreamSampleKind::Pcm16 => self.mix.convert(
+                            std::slice::from_raw_parts(data.cast::<i16>(), len),
+                            |sample| f32::from(sample) / 32768.0,
+                            &mut self.scratch,
+                        ),
+                    }
+                }
                 self.capture.ReleaseBuffer(frames)?;
                 self.frames_captured += frames as u64;
                 sink(&self.scratch);
             }
         }
-    }
-}
-
-/// Converts one WASAPI capture packet into interleaved stereo f32.
-///
-/// Channel mapping: mono is duplicated to both sides, layouts with more than
-/// two channels contribute their first two channels only.
-unsafe fn convert_to_stereo_f32(
-    data: *const u8,
-    frames: usize,
-    channels: usize,
-    kind: StreamSampleKind,
-    silent: bool,
-    out: &mut Vec<f32>,
-) {
-    out.clear();
-    out.reserve(frames * 2);
-    if silent {
-        out.extend(std::iter::repeat_n(0.0f32, frames * 2));
-        return;
-    }
-    match kind {
-        StreamSampleKind::Float32 => {
-            let samples =
-                unsafe { std::slice::from_raw_parts(data as *const f32, frames * channels) };
-            for frame in samples.chunks_exact(channels) {
-                let (left, right) = spread_channels(frame);
-                out.push(left);
-                out.push(right);
-            }
-        }
-        StreamSampleKind::Pcm16 => {
-            let samples =
-                unsafe { std::slice::from_raw_parts(data as *const i16, frames * channels) };
-            for frame in samples.chunks_exact(channels) {
-                let left = frame[0] as f32 / 32768.0;
-                let right = frame[frame.len().min(2) - 1] as f32 / 32768.0;
-                out.push(left);
-                out.push(right);
-            }
-        }
-    }
-}
-
-fn spread_channels(frame: &[f32]) -> (f32, f32) {
-    match frame.len() {
-        1 => (frame[0], frame[0]),
-        _ => (frame[0], frame[1]),
     }
 }
 

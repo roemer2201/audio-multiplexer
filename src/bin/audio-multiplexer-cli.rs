@@ -230,7 +230,13 @@ fn restore_session(
 /// restore keeps following the default render device. Settings that only the
 /// GUI uses and reserved fields (delay_ms) of existing entries are preserved.
 fn persist_session(source: Option<String>, targets: &[engine::Target]) {
-    let previous = config::load().unwrap_or_default();
+    let previous = match config::load() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("warning: leaving unreadable configuration untouched: {err:#}");
+            return;
+        }
+    };
     let new_config = config::Config {
         source,
         targets: targets
@@ -285,10 +291,17 @@ fn resolve_device<'a>(selector: &str, devices: &'a [DeviceInfo]) -> Result<&'a D
             )
         });
     }
-    devices
-        .iter()
-        .find(|d| d.id == selector || d.name == selector)
-        .with_context(|| format!("no active render device matches '{selector}'"))
+    if let Some(device) = devices.iter().find(|d| d.id == selector) {
+        return Ok(device);
+    }
+    let mut matches = devices.iter().filter(|d| d.name == selector);
+    let device = matches
+        .next()
+        .with_context(|| format!("no active render device matches '{selector}'"))?;
+    if matches.next().is_some() {
+        bail!("multiple devices named '{selector}'; use an endpoint ID or index from list");
+    }
+    Ok(device)
 }
 
 fn resolve_source<'a>(selector: Option<&str>, devices: &'a [DeviceInfo]) -> Result<&'a DeviceInfo> {
@@ -364,6 +377,7 @@ mod tests {
                 mix_format: devices::MixFormat {
                     sample_rate: 48000,
                     channels: 2,
+                    channel_mask: 3,
                     bits_per_sample: 32,
                     sample_type: devices::SampleType::Float,
                 },
@@ -380,6 +394,18 @@ mod tests {
             ..Default::default()
         };
         (devices, saved)
+    }
+
+    #[test]
+    fn selectors_prefer_ids_and_reject_ambiguous_names() {
+        let (mut devices, _) = fixtures();
+        devices[0].name = "target".into();
+        assert_eq!(resolve_device("target", &devices).unwrap().id, "target");
+        for device in &mut devices {
+            device.name = "USB".into();
+        }
+        assert!(resolve_device("USB", &devices).is_err());
+        assert_eq!(resolve_device("1", &devices).unwrap().id, "target");
     }
 
     #[test]

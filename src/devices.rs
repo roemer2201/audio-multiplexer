@@ -14,7 +14,7 @@ use windows::Win32::Media::Audio::{
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
-use windows::core::{HSTRING, Result};
+use windows::core::{GUID, HSTRING, Result};
 
 // Format tag values from mmreg.h. Defined locally to avoid pulling in the
 // whole multimedia feature set for three constants.
@@ -22,10 +22,9 @@ const WAVE_FORMAT_TAG_PCM: u16 = 0x0001;
 const WAVE_FORMAT_TAG_IEEE_FLOAT: u16 = 0x0003;
 const WAVE_FORMAT_TAG_EXTENSIBLE: u16 = 0xFFFE;
 
-// Data1 fields of KSDATAFORMAT_SUBTYPE_PCM / _IEEE_FLOAT. The remaining GUID
-// fields are the fixed media-type suffix 0000-0010-8000-00aa00389b71.
-const SUBTYPE_DATA1_PCM: u32 = 0x0000_0001;
-const SUBTYPE_DATA1_IEEE_FLOAT: u32 = 0x0000_0003;
+// Match the complete KS subtype, including the media-type suffix.
+const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
 #[derive(Clone)]
 pub struct DeviceInfo {
@@ -39,6 +38,7 @@ pub struct DeviceInfo {
 pub struct MixFormat {
     pub sample_rate: u32,
     pub channels: u16,
+    pub channel_mask: u32,
     pub bits_per_sample: u16,
     pub sample_type: SampleType,
 }
@@ -189,24 +189,74 @@ unsafe fn friendly_name(device: &IMMDevice) -> Result<String> {
 unsafe fn parse_format(format_ptr: *const WAVEFORMATEX) -> MixFormat {
     unsafe {
         let format = *format_ptr;
-        let sample_type = match format.wFormatTag {
+        let mut channel_mask = 0;
+        let mut sample_type = match format.wFormatTag {
             WAVE_FORMAT_TAG_PCM => SampleType::Pcm,
             WAVE_FORMAT_TAG_IEEE_FLOAT => SampleType::Float,
-            WAVE_FORMAT_TAG_EXTENSIBLE => {
+            WAVE_FORMAT_TAG_EXTENSIBLE if format.cbSize >= 22 => {
                 let extensible = *(format_ptr as *const WAVEFORMATEXTENSIBLE);
-                match extensible.SubFormat.data1 {
-                    SUBTYPE_DATA1_PCM => SampleType::Pcm,
-                    SUBTYPE_DATA1_IEEE_FLOAT => SampleType::Float,
-                    _ => SampleType::Other(format.wFormatTag),
+                channel_mask = extensible.dwChannelMask;
+                let subtype = extensible.SubFormat;
+                if subtype == PCM {
+                    SampleType::Pcm
+                } else if subtype == IEEE_FLOAT {
+                    SampleType::Float
+                } else {
+                    SampleType::Other(format.wFormatTag)
                 }
             }
             other => SampleType::Other(other),
         };
+        // Both packet converters form typed slices from the frame count.
+        // Never reinterpret a stream with a different byte stride.
+        if format.nChannels == 0
+            || format.nSamplesPerSec == 0
+            || u32::from(format.nBlockAlign) * 8
+                != u32::from(format.nChannels) * u32::from(format.wBitsPerSample)
+        {
+            sample_type = SampleType::Other(format.wFormatTag);
+        }
         MixFormat {
+            channel_mask,
             sample_rate: format.nSamplesPerSec,
             channels: format.nChannels,
             bits_per_sample: format.wBitsPerSample,
             sample_type,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_linear_formats_can_be_used_as_typed_slices() {
+        let mut format = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_TAG_EXTENSIBLE,
+                nChannels: 6,
+                nSamplesPerSec: 48000,
+                wBitsPerSample: 32,
+                nBlockAlign: 24,
+                cbSize: 22,
+                ..Default::default()
+            },
+            dwChannelMask: 0x60f,
+            SubFormat: IEEE_FLOAT,
+            ..Default::default()
+        };
+        let parse =
+            |f: &WAVEFORMATEXTENSIBLE| unsafe { parse_format(std::ptr::from_ref(f).cast()) };
+        assert_eq!(parse(&format).channel_mask, 0x60f);
+        assert!(parse(&format).stream_kind() == Some(StreamSampleKind::Float32));
+        format.Format.nBlockAlign = 12;
+        assert!(parse(&format).stream_kind().is_none());
+        format.Format.nBlockAlign = 24;
+        format.SubFormat = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b72);
+        assert!(parse(&format).stream_kind().is_none());
+        format.SubFormat = IEEE_FLOAT;
+        format.Format.cbSize = 0;
+        assert!(parse(&format).stream_kind().is_none());
     }
 }

@@ -21,7 +21,7 @@ use crate::hotplug::HotplugWatcher;
 use crate::icon;
 use crate::instance::GuiInstance;
 use crate::recovery::Retry;
-use crate::session::RunIntent;
+use crate::session::{DeviceChange, RunIntent};
 use crate::tray::{Tray, TrayCommand};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
@@ -218,7 +218,7 @@ impl App {
             last_error,
             engine_notice: None,
         };
-        app.refresh_devices();
+        app.device_change_pending = !app.refresh_devices();
         app
     }
 
@@ -409,24 +409,18 @@ impl App {
     fn reconcile_after_device_change(&mut self) {
         // Reconciling against a stale list would miss the change entirely.
         self.device_change_pending = !self.refresh_devices();
-        if self.device_change_pending || !self.run_intent.requested() {
+        if self.device_change_pending {
             return;
         }
-        let Some(running) = &self.engine else {
-            if self.run_intent.should_resume(
-                self.effective_source().is_some(),
-                self.desired_target_ids().len(),
-            ) {
-                self.start_engine();
-            }
-            return;
-        };
-        let source_changed =
-            self.effective_source().map(|d| d.id.as_str()) != Some(running.source_id.as_str());
-        if source_changed {
-            self.restart_engine_if_running();
-        } else {
-            self.reconcile_targets();
+        match self.run_intent.device_change(
+            self.engine.as_ref().map(|r| r.source_id.as_str()),
+            self.effective_source().map(|d| d.id.as_str()),
+            self.desired_target_ids().len(),
+        ) {
+            DeviceChange::Wait => {}
+            DeviceChange::Start => self.start_engine(),
+            DeviceChange::Restart => self.restart_engine_if_running(),
+            DeviceChange::ReconcileTargets => self.reconcile_targets(),
         }
     }
 
@@ -756,7 +750,7 @@ impl eframe::App for App {
                         ui.label("stopped");
                     }
                     if self.watcher.is_none() && ui.button("Refresh devices").clicked() {
-                        self.refresh_devices();
+                        self.reconcile_after_device_change();
                     }
                 });
             });
