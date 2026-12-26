@@ -15,24 +15,24 @@ jobs:
     name: Build and draft release
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install stable Rust toolchain
         run: rustup toolchain install stable --profile minimal
       - name: Build
-        run: cargo build --release
+        run: cargo build --locked --release
       - name: Test
-        run: cargo test --release
+        run: cargo test --locked --release
       - name: Package portable zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/audio-multiplexer.exe dist/
           Copy-Item README.md,LICENSE dist/
-          Compress-Archive -Path dist/* -DestinationPath "audio-multiplexer-${{ github.ref_name }}-windows-x64.zip"
+          Compress-Archive -Path dist/* -DestinationPath "audio-multiplexer-$env:GITHUB_REF_NAME-windows-x64.zip"
       - name: Build installer (Inno Setup, preinstalled on windows-latest)
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
+          $version = $env:GITHUB_REF_NAME.Substring(1)
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=$version installer\setup.iss
       - name: Draft GitHub release
         uses: softprops/action-gh-release@v2
