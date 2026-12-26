@@ -97,7 +97,7 @@ This prevents integral windup from gaps in the capture timeline.
 ## Measuring sync between two devices
 
 1. Run the click generator on both devices under test:
-   `audio-multiplexer test-tone --target A --target B --seconds 1800`
+   `audio-multiplexer-cli test-tone --target A --target B --seconds 1800`
    (1 kHz burst, 10 ms long, once per second, sample-identical on all
    targets).
 2. Record both outputs simultaneously: line-out of both devices into a

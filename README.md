@@ -14,12 +14,22 @@ latency not reported by the driver can leave an audible offset.
 
 ## Status
 
-Feature-complete for v1 (phases 0-10 of [PLAN.md](PLAN.md)):
+Feature-complete for v1 (phases 0-10 of [PLAN.md](PLAN.md)). There is
+no release yet; see [Building](#building).
 
-- GUI (default when started without arguments): source picker, target
-  checkboxes with volume sliders, live status per device, hot-plug
-  handling (replugged devices rejoin automatically), settings
-  persisted to `%APPDATA%\audio-multiplexer\config.toml`
+The GUI (`audio-multiplexer.exe`) offers:
+
+- source picker, target checkboxes with volume sliders, live status per
+  device
+- hot-plug handling and automatic recovery: replugged devices rejoin,
+  and devices that fail (for example after a sample rate change) are
+  opened again with growing delays of up to 30 seconds
+- a tray icon to show the window, start or stop the engine, and quit;
+  optionally minimize to the tray and start minimized in the tray
+- settings persisted to `%APPDATA%\audio-multiplexer\config.toml`
+
+The command line tool (`audio-multiplexer-cli.exe`) offers:
+
 - `list` - enumerate all active render endpoints with ID, friendly
   name, default marker, and shared-mode mix format
 - `record` - capture a render endpoint via WASAPI loopback into a WAV
@@ -35,9 +45,8 @@ Runtime validation on real hardware (drift measurement, see
 docs/drift.md) is still pending before a v1.0.0 release is tagged.
 
 Deferred to a later version: per-device delay configuration (the
-config file already reserves `delay_ms`), tray minimization, a
-separate windowed launcher (starting the GUI from Explorer currently
-also opens a console window).
+config file already reserves `delay_ms`), starting with Windows, and
+starting playback automatically.
 
 ## Requirements
 
@@ -55,17 +64,24 @@ be delayed, so the copies will audibly lag behind it (echo limitation).
 
 ## Installation
 
-From the [GitHub releases](https://github.com/roemer2201/audio-multiplexer/releases):
+Once the first version is published, the
+[GitHub releases](https://github.com/roemer2201/audio-multiplexer/releases)
+provide:
 
 - `audio-multiplexer-setup-<version>.exe` - per-user installer (no
   administrator rights needed, installs below
   `%LOCALAPPDATA%\Programs`, creates a Start Menu entry and an
-  uninstaller). Built with Inno Setup by the release workflow.
+  uninstaller). Built with Inno Setup by the release workflow. Setup and
+  Uninstall ask to close a running application first; silent runs
+  (`/VERYSILENT /SUPPRESSMSGBOXES`) stop with a nonzero exit code instead.
 - `audio-multiplexer-<version>-windows-x64.zip` - portable version;
   unpack anywhere and run `audio-multiplexer.exe`.
 
 The binaries are not code-signed; Windows SmartScreen may warn on
-first launch ("More info" > "Run anyway"). Uninstalling keeps the
+first launch ("More info" > "Run anyway"). If Smart App Control is
+active on Windows 11, it can block them, and Windows offers
+[no exception for a single application](https://support.microsoft.com/en-us/topic/what-is-smart-app-control-285ea03d-fa88-4d56-882e-6698afdb7003).
+Uninstalling keeps the
 per-user config (`%APPDATA%\audio-multiplexer\config.toml`).
 
 ## Setup
@@ -81,16 +97,25 @@ per-user config (`%APPDATA%\audio-multiplexer\config.toml`).
 Selections and volumes are saved automatically and restored on the
 next start.
 
+### Tray
+
+- "Minimize to tray" hides a minimized window completely, also from the
+  taskbar. The close button still ends the application.
+- "Start minimized in tray" opens no window at startup. Playback does not
+  start by itself; use "Start" in the tray menu.
+- A left click on the icon or "Show window" in its menu brings the window
+  back. Starting the application a second time does the same instead of
+  opening another instance.
+
 ## CLI usage
 
 ```
-audio-multiplexer                 (starts the GUI; same as "gui")
-audio-multiplexer list
-audio-multiplexer record [--source <DEV>] [--seconds 10] [--out capture.wav]
-audio-multiplexer play [--source <DEV>] --target <DEV> [--target <DEV> ...]
-                       [--volume <DEV>=<0-100> ...]
-audio-multiplexer play            (restores the saved configuration)
-audio-multiplexer test-tone --target <DEV> --target <DEV> [--seconds N]
+audio-multiplexer-cli list
+audio-multiplexer-cli record [--source <DEV>] [--seconds 10] [--out capture.wav]
+audio-multiplexer-cli play [--source <DEV>] --target <DEV> [--target <DEV> ...]
+                           [--volume <DEV>=<0-100> ...]
+audio-multiplexer-cli play        (restores the saved configuration)
+audio-multiplexer-cli test-tone --target <DEV> --target <DEV> [--seconds N]
 ```
 
 `<DEV>` is an index from `list`, an endpoint ID, or an exact device
@@ -115,6 +140,8 @@ Notes:
 
 - Loopback only delivers audio while something is playing on the
   source endpoint; during silence the engine rebuffers.
+- The CLI does not reopen failed devices. It exits with an error if the
+  source or all targets fail, so that a calling script can react.
 - A target must not be the same device as the loopback source (this
   would create a feedback loop); the CLI rejects it and the GUI
   excludes the source from the target list.
@@ -128,10 +155,15 @@ cargo build --release
 ```
 
 CI runs `cargo fmt --check`, `cargo clippy -- -D warnings`, build and
-tests on windows-latest. Pushing a tag `v*` builds the portable zip
-and the Inno Setup installer (`installer/setup.iss`) and drafts a
-GitHub release (see `.github/workflows/release.yml`). To build the
-installer locally, install Inno Setup 6 and run:
+tests on windows-latest. It also builds the portable zip and the Inno
+Setup installer (`installer/setup.iss`) and tests installation and
+uninstallation (`.github/workflows/package.yml`).
+
+To release, set the version in `Cargo.toml` and push the matching tag
+(`v1.0.0` for version 1.0.0). The release workflow repeats the packaging
+and drafts a GitHub release; a tag that does not match fails.
+
+To build the installer locally, install Inno Setup 6 and run:
 
 ```
 cargo build --release
