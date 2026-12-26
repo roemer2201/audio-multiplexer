@@ -1,7 +1,7 @@
 ; Inno Setup script for audio-multiplexer.
 ;
-; Compiled by the release workflow on windows-latest, where Inno Setup 6
-; is preinstalled (see .github/workflows/release.yml):
+; Compiled by .github/workflows/package.yml on windows-latest, where Inno Setup 6
+; is preinstalled:
 ;   ISCC.exe /DAppVersion=<x.y.z> installer\setup.iss
 ; Expects both release binaries (graphical and command line) in
 ; ..\target\release.
