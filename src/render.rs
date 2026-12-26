@@ -185,9 +185,11 @@ pub fn run(params: RenderParams, mut reader: Reader, stop: Arc<AtomicBool>) -> R
         // enough input, then latch with a device-specific ring lag so that
         // ring plus output pipeline reaches the common playback budget.
         if rebuffering {
-            let ring_target = latch_frames(target, pending, resampler.input_frames_max());
-            if ready && reader.available() >= ring_target {
-                reader.seek_to_latest(ring_target);
+            let (fill, progress) = reader.timed_fill(params.source_rate);
+            let ring_target =
+                latch_frames(target, pending + progress, resampler.input_frames_max());
+            if ready && fill >= ring_target {
+                reader.seek_to_latest(fill, ring_target);
                 resample::reset_for_reseek(&mut resampler);
                 controller.reset();
                 stats.set_drift_ppm(0);
@@ -253,9 +255,10 @@ pub fn run(params: RenderParams, mut reader: Reader, stop: Arc<AtomicBool>) -> R
 
         // Compare playback positions in source-frame units, including data
         // in the resampler and every sample still ahead of the device clock.
-        let fill = reader.available();
         let played = read_played_frames(&clock, clock_frequency, device_rate, qpc_frequency)?;
+        let (fill, progress) = reader.timed_fill(params.source_rate);
         let lag = fill as f64
+            + progress
             + pending_source_frames(
                 submitted_frames,
                 played,

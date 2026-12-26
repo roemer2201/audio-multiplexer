@@ -22,8 +22,17 @@ data already transferred from the endpoint buffer into the output pipeline.
 Resampler output_delay is included as well. Converted to source-frame units:
 
     playback lag = unread source frames
+                 + estimated source progress since the last packet
                  + (submitted output - played output + resampler delay)
                    / current output-to-input ratio
+
+Source packets arrive in bursts. Two render callbacks just before and
+after a publication would otherwise measure lag differing by almost
+one packet. The writer timestamps each publication on a monotonic clock.
+Readers extrapolate at the source rate for up to 20 ms, including when
+choosing their initial read position. Only published frames are readable.
+This models packet timing, not the physical capture timestamp. Polling
+jitter, scheduler stalls and gaps can still affect the estimate.
 
 This replaces the original equal-ring-fill approach: its rationale was
 avoiding device-clock bookkeeping and using fill trends as an indirect
