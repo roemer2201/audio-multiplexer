@@ -227,8 +227,8 @@ fn restore_session(
 
 /// Saves the session (phase 7: restart restores devices and volumes). An
 /// explicitly given source is stored; otherwise the source stays None so a
-/// restore keeps following the default render device. Reserved fields
-/// (delay_ms) of existing entries are preserved.
+/// restore keeps following the default render device. Settings that only the
+/// GUI uses and reserved fields (delay_ms) of existing entries are preserved.
 fn persist_session(source: Option<String>, targets: &[engine::Target]) {
     let previous = config::load().unwrap_or_default();
     let new_config = config::Config {
@@ -242,6 +242,7 @@ fn persist_session(source: Option<String>, targets: &[engine::Target]) {
                 delay_ms: previous.target(&t.id).map(|p| p.delay_ms).unwrap_or(0),
             })
             .collect(),
+        ..previous
     };
     if new_config != previous
         && let Err(err) = config::save(&new_config)
@@ -376,6 +377,7 @@ mod tests {
                 volume: 80,
                 delay_ms: 0,
             }],
+            ..Default::default()
         };
         (devices, saved)
     }

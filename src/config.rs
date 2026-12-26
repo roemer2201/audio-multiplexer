@@ -15,6 +15,12 @@ pub struct Config {
     /// Endpoint ID of the loopback source; None means the default render
     /// device at engine start.
     pub source: Option<String>,
+    /// Hide a minimized window; it is reachable through the tray icon.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// Start with a hidden window, independent of `minimize_to_tray`.
+    #[serde(default)]
+    pub start_in_tray: bool,
     #[serde(default)]
     pub targets: Vec<TargetConfig>,
 }
@@ -101,6 +107,8 @@ mod tests {
     fn roundtrip_preserves_all_fields() {
         let config = Config {
             source: Some("{id-source}".to_string()),
+            minimize_to_tray: true,
+            start_in_tray: true,
             targets: vec![TargetConfig {
                 id: "{id-a}".to_string(),
                 name: "Speakers".to_string(),
@@ -121,6 +129,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.source, None);
+        assert!(!parsed.minimize_to_tray);
+        assert!(!parsed.start_in_tray);
         assert_eq!(parsed.targets[0].volume, 100);
         assert_eq!(parsed.targets[0].delay_ms, 0);
         assert_eq!(parsed.targets[0].name, "");

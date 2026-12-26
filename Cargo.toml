@@ -19,6 +19,8 @@ toml = "1.1"
 # Keep the signal-processing core testable without a Windows audio device.
 [target.'cfg(windows)'.dependencies]
 eframe = "0.35"
+# The default features only select the Linux backend.
+tray-icon = { version = "0.29", default-features = false }
 # Direct dependency because the #[implement] macro emits windows_core paths.
 windows-core = "0.62"
 

@@ -18,9 +18,11 @@ use crate::config::{self, Config, TargetConfig};
 use crate::devices::{self, DeviceInfo};
 use crate::engine::{self, EngineHandle, EngineState, Target, Volume};
 use crate::hotplug::HotplugWatcher;
+use crate::icon;
 use crate::instance::GuiInstance;
 use crate::recovery::Retry;
 use crate::session::RunIntent;
+use crate::tray::{Tray, TrayCommand};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// Interval of the device and engine checks, which also refresh the status.
@@ -29,6 +31,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub fn run_gui(mut instance: GuiInstance) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(egui::IconData {
+                rgba: icon::rgba(),
+                width: icon::SIZE,
+                height: icon::SIZE,
+            })
             .with_inner_size([560.0, 560.0])
             .with_min_inner_size([420.0, 320.0]),
         ..Default::default()
@@ -39,7 +46,7 @@ pub fn run_gui(mut instance: GuiInstance) -> Result<()> {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             instance.on_show_request(move || show_window(&ctx));
-            Ok(Box::new(App::new(instance)) as Box<dyn eframe::App>)
+            Ok(Box::new(App::new(instance, &cc.egui_ctx)) as Box<dyn eframe::App>)
         }),
     )
     .map_err(|e| anyhow!("GUI failed: {e}"))
@@ -59,11 +66,24 @@ pub fn show_error(message: &str) {
 
 /// Restores the window and brings it to the front. Callable from any thread.
 fn show_window(ctx: &egui::Context) {
-    ctx.send_viewport_cmd_to(
-        egui::ViewportId::ROOT,
+    for command in [
+        egui::ViewportCommand::Visible(true),
         egui::ViewportCommand::Minimized(false),
-    );
-    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        egui::ViewportCommand::Focus,
+    ] {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, command);
+    }
+}
+
+/// Removes the window from the desktop and the taskbar. It stays minimized
+/// while it is hidden, because eframe does not paint minimized windows.
+fn hide_window(ctx: &egui::Context) {
+    for command in [
+        egui::ViewportCommand::Visible(false),
+        egui::ViewportCommand::Minimized(true),
+    ] {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, command);
+    }
 }
 
 /// Suffix for an error message while a restart is scheduled.
@@ -136,6 +156,12 @@ struct App {
     target_retries: HashMap<String, Retry>,
     retired_engines: Vec<EngineHandle>,
     watcher: Option<HotplugWatcher>,
+    /// None if the icon could not be created; the window is never hidden then.
+    tray: Option<Tray>,
+    /// Hide the window in the first pass. eframe shows it unconditionally
+    /// after the first frame, so it cannot be created hidden.
+    hide_at_start: bool,
+    was_minimized: bool,
     /// A device change whose re-enumeration failed; retried every frame,
     /// because the watcher notifications were already drained.
     device_change_pending: bool,
@@ -145,7 +171,7 @@ struct App {
 }
 
 impl App {
-    fn new(instance: GuiInstance) -> Self {
+    fn new(instance: GuiInstance, ctx: &egui::Context) -> Self {
         let mut last_error = None;
         let com = match ComGuard::new() {
             Ok(guard) => Some(guard),
@@ -165,6 +191,14 @@ impl App {
                 None
             }
         };
+        let tray = match Tray::new(ctx) {
+            Ok(tray) => Some(tray),
+            Err(err) => {
+                last_error = Some(format!("tray icon unavailable: {err:#}"));
+                None
+            }
+        };
+        let hide_at_start = config.start_in_tray && tray.is_some();
         let mut app = Self {
             _instance: instance,
             _com: com,
@@ -177,6 +211,9 @@ impl App {
             target_retries: HashMap::new(),
             retired_engines: Vec::new(),
             watcher,
+            tray,
+            hide_at_start,
+            was_minimized: false,
             device_change_pending: false,
             last_error,
             engine_notice: None,
@@ -504,6 +541,47 @@ impl App {
         }
     }
 
+    /// Runs the commands of the tray menu and hides a minimized window.
+    fn update_tray(&mut self, ctx: &egui::Context) {
+        while let Some(command) = self.tray.as_ref().and_then(Tray::next_command) {
+            match command {
+                TrayCommand::ShowWindow => show_window(ctx),
+                TrayCommand::ToggleEngine if self.run_intent.requested() => self.request_stop(),
+                TrayCommand::ToggleEngine => self.request_start(),
+                TrayCommand::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+        let requested = self.run_intent.requested();
+        let status = self.status();
+        let Some(tray) = &mut self.tray else {
+            return;
+        };
+        tray.set_state(requested, status);
+
+        // React only to the transition: a window that is about to be shown
+        // still counts as minimized in this pass.
+        let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        let just_minimized = minimized && !self.was_minimized;
+        self.was_minimized = minimized;
+        if std::mem::take(&mut self.hide_at_start)
+            || (just_minimized && self.config.minimize_to_tray)
+        {
+            hide_window(ctx);
+        }
+    }
+
+    fn settings_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(self.tray.is_some(), |ui| {
+            ui.horizontal(|ui| {
+                let minimize = ui.checkbox(&mut self.config.minimize_to_tray, "Minimize to tray");
+                let start = ui.checkbox(&mut self.config.start_in_tray, "Start minimized in tray");
+                if minimize.changed() || start.changed() {
+                    self.mark_dirty();
+                }
+            });
+        });
+    }
+
     fn source_section(&mut self, ui: &mut egui::Ui) {
         let devices = self.devices.clone();
         let selected_label = match &self.config.source {
@@ -650,6 +728,7 @@ impl eframe::App for App {
             self.reconcile_after_device_change();
         }
         self.retry_failed(Instant::now());
+        self.update_tray(ctx);
         self.save_if_due(false);
         ctx.request_repaint_after(POLL_INTERVAL);
     }
@@ -705,6 +784,7 @@ impl eframe::App for App {
             }
 
             self.source_section(ui);
+            self.settings_section(ui);
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.targets_section(ui);
