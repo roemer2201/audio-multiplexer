@@ -81,6 +81,12 @@ per-user config (`%APPDATA%\audio-multiplexer\config.toml`).
 Selections and volumes are saved automatically and restored on the
 next start.
 
+Capture and recording use stereo. Mono is duplicated. For common 5.1
+and 7.1 layouts the speaker mask routes center dialogue to both sides
+and surround channels to their respective sides. The mix is normalized
+to allow for simultaneous peaks and omits the dedicated LFE channel.
+For unknown multichannel layouts, select stereo in the source settings.
+
 ## CLI usage
 
 ```
@@ -93,7 +99,7 @@ audio-multiplexer play            (restores the saved configuration)
 audio-multiplexer test-tone --target <DEV> --target <DEV> [--seconds N]
 ```
 
-`<DEV>` is an index from `list`, an endpoint ID, or an exact device
+`<DEV>` is an index from `list`, an endpoint ID, or a unique exact device
 name. `--source` defaults to the Windows default render device.
 The engine prints a status line per device every 5 seconds (buffer
 fill, volume, applied drift correction, underruns); stop it with

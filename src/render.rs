@@ -32,7 +32,7 @@ use crate::devices::{self, StreamSampleKind};
 use crate::engine::{DeviceStats, EngineState, Volume};
 use crate::resample::{self, CORRECTION_LIMIT};
 use crate::ring::{CHANNELS, ReadError, Reader};
-use crate::sync::{SyncBudget, pending_source_frames, played_frames};
+use crate::sync::{SyncBudget, latch_frames, pending_source_frames, played_frames};
 
 /// How often the drift controller updates the resampling ratio.
 const CONTROL_INTERVAL: Duration = Duration::from_millis(100);
@@ -171,22 +171,26 @@ pub fn run(params: RenderParams, mut reader: Reader, stop: Arc<AtomicBool>) -> R
             resampler.output_delay(),
             resampler.resample_ratio(),
         );
+        // Acquire the startup gate before reading the budget so that the
+        // last worker's pipeline is included even on its first ready pass.
+        let ready = params.sync.ready();
         let target = params.sync.target_frames();
         controller.set_target(target as f64);
-        let ring_target = (target as f64 - pending).max(1.0).ceil() as u64;
         let frames_out = buffer_frames - padding;
         if frames_out == 0 {
             continue;
         }
 
-        // After start or an underrun, wait until the source has produced a
+        // After start or an underrun, wait until the source has produced
         // enough input, then latch with a device-specific ring lag so that
         // ring plus output pipeline reaches the common playback budget.
         if rebuffering {
-            if params.sync.ready() && reader.available() >= ring_target {
+            let ring_target = latch_frames(target, pending, resampler.input_frames_max());
+            if ready && reader.available() >= ring_target {
                 reader.seek_to_latest(ring_target);
                 resample::reset_for_reseek(&mut resampler);
                 controller.reset();
+                stats.set_drift_ppm(0);
                 current_gain = 0.0;
                 rebuffering = false;
                 stats.set_state(EngineState::Running);

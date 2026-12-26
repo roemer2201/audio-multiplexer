@@ -14,7 +14,7 @@
 //! must reseek; the check is repeated after copying to reject torn data.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 /// The canonical stream is always interleaved stereo.
 pub const CHANNELS: usize = 2;
@@ -65,6 +65,10 @@ impl Ring {
 
     fn write_chunk(&self, samples: &[f32]) {
         let start = self.write_pos.load(Ordering::Relaxed);
+        // Pair with the reader's post-copy fence. Observing even one reused
+        // sample must make the preceding chunk's publication visible to the
+        // final region check. The safety margin covers this in-flight chunk.
+        fence(Ordering::Release);
         let cap_samples = self.samples.len() as u64;
         let base = start * CHANNELS as u64;
         for (i, &sample) in samples.iter().enumerate() {
@@ -127,6 +131,7 @@ impl Reader {
         }
         // Re-check after copying: if the writer advanced into our region
         // meanwhile, the copied data may be torn and must be discarded.
+        fence(Ordering::Acquire);
         if !self.region_valid(self.ring.write_pos()) {
             return Err(ReadError::Overwritten);
         }
