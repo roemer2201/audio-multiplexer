@@ -86,18 +86,20 @@ impl Tray {
         self.commands.try_recv().ok()
     }
 
-    /// Reflects the engine state in the tooltip and the menu.
-    pub fn set_state(&mut self, requested: bool, status: &str) {
+    /// Verify shell registration before hiding the only window. On Windows,
+    /// tray-icon 0.29 can return a handle even if NIM_ADD failed (for example
+    /// before Explorer is ready). A tooltip update checks NIM_MODIFY.
+    pub fn set_state(&mut self, requested: bool, status: &str, before_hide: bool) -> bool {
         let state = (requested, status.to_string());
-        if self.shown.as_ref() == Some(&state) {
-            return;
+        if self.shown.as_ref() != Some(&state) {
+            self.toggle
+                .set_text(if requested { "Stop" } else { "Start" });
+            self.shown = Some(state);
+        } else if !before_hide {
+            return true;
         }
-        self.toggle
-            .set_text(if requested { "Stop" } else { "Start" });
-        // The tooltip is informative only; the next change tries again.
-        let _ = self
-            .icon
-            .set_tooltip(Some(format!("Audio Multiplexer - {status}")));
-        self.shown = Some(state);
+        self.icon
+            .set_tooltip(Some(format!("Audio Multiplexer - {status}")))
+            .is_ok()
     }
 }

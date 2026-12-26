@@ -8,7 +8,10 @@
 //!
 //! This module only decides when to act, so it is testable without devices.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+use crate::config::Config;
 
 /// Delays before consecutive attempts; the last one repeats.
 const BACKOFF: [Duration; 6] = [
@@ -65,6 +68,30 @@ impl Retry {
     }
 }
 
+/// Schedule from the saved selection, not just the surviving workers.
+/// A failed spawn or a transient enumeration failure can leave no worker
+/// (and hence no statistics) for an output that should still be playing.
+pub fn due_outputs(
+    retries: &mut HashMap<String, Retry>,
+    config: &Config,
+    source: &str,
+    healthy: impl Fn(&str) -> bool,
+    now: Instant,
+) -> Vec<String> {
+    retries.retain(|id, _| id != source && config.target(id).is_some());
+    let mut due = Vec::new();
+    for target in &config.targets {
+        if target.id == source {
+            continue;
+        }
+        let retry = retries.entry(target.id.clone()).or_default();
+        if retry.poll(!healthy(&target.id), now) {
+            due.push(target.id.clone());
+        }
+    }
+    due
+}
+
 /// What to do after a wait for the device event timed out.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Timeout {
@@ -115,6 +142,36 @@ impl EventWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_workers_are_retried_until_recovered_or_deselected() {
+        let mut config: Config = toml::from_str(
+            "[[targets]]\nid='source'\n[[targets]]\nid='healthy'\n[[targets]]\nid='lost'",
+        )
+        .unwrap();
+        let mut retries = HashMap::new();
+        let start = Instant::now();
+        let poll = |retries: &mut HashMap<String, Retry>, config: &Config, ms, recovered| {
+            due_outputs(
+                retries,
+                config,
+                "source",
+                |id| id == "healthy" || recovered,
+                start + Duration::from_millis(ms),
+            )
+        };
+        assert!(poll(&mut retries, &config, 0, false).is_empty());
+        assert_eq!(poll(&mut retries, &config, 500, false), ["lost"]);
+        // The first spawn failed. No new hot-plug event arrived.
+        assert!(poll(&mut retries, &config, 600, false).is_empty());
+        assert_eq!(poll(&mut retries, &config, 1600, false), ["lost"]);
+        assert!(poll(&mut retries, &config, 1700, true).is_empty());
+        assert!(poll(&mut retries, &config, 1800, false).is_empty());
+        config.targets.pop();
+        assert!(poll(&mut retries, &config, 4000, false).is_empty());
+        assert!(!retries.contains_key("lost"));
+        assert!(!retries.contains_key("source"));
+    }
 
     /// Polls a permanently failing device every 100 ms and returns the times
     /// of the attempts in milliseconds.

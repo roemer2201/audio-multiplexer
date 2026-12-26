@@ -52,8 +52,11 @@ impl RunningMarker {
 
 /// Returns the mutex and whether another process had created it before.
 fn create_mutex(name: &str) -> Result<(OwnedHandle, bool)> {
+    // Keep the string alive until after GetLastError. Dropping a temporary
+    // here could call into Windows between CreateMutexW and GetLastError.
+    let name = HSTRING::from(name);
     unsafe {
-        let handle = CreateMutexW(None, false, &HSTRING::from(name))?;
+        let handle = CreateMutexW(None, false, &name)?;
         // Success leaves ERROR_ALREADY_EXISTS as the only other information.
         let existed = GetLastError() == ERROR_ALREADY_EXISTS;
         Ok((OwnedHandle(handle), existed))
