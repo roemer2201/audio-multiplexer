@@ -186,7 +186,10 @@ impl App {
             }
         };
         let config = config::load().unwrap_or_else(|err| {
-            last_error = Some(format!("config not loaded: {err:#}"));
+            last_error = Some(format!(
+                "config not loaded; the next change keeps it as {}: {err:#}",
+                config::INVALID_NAME
+            ));
             Config::default()
         });
         let watcher = match HotplugWatcher::new() {
@@ -802,7 +805,7 @@ impl eframe::App for App {
             ui.separator();
 
             if let Some(error) = self.last_error.clone() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(egui::Color32::from_rgb(200, 80, 80), &error);
                     if ui.small_button("x").clicked() {
                         self.last_error = None;
@@ -811,7 +814,7 @@ impl eframe::App for App {
             }
             if let Some(mut notice) = self.engine_notice.clone() {
                 notice += &next_attempt(&self.source_retry);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(egui::Color32::from_rgb(200, 150, 60), &notice);
                     if ui.small_button("x").clicked() {
                         self.engine_notice = None;
