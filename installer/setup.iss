@@ -1,9 +1,10 @@
 ; Inno Setup script for audio-multiplexer.
 ;
-; Compiled by the release workflow on windows-latest, where Inno Setup 6
-; is preinstalled (see .github/workflows/release.yml):
+; Compiled by .github/workflows/package.yml on windows-latest, where Inno Setup 6
+; is preinstalled:
 ;   ISCC.exe /DAppVersion=<x.y.z> installer\setup.iss
-; Expects the release binary at ..\target\release\audio-multiplexer.exe.
+; Expects both release binaries (graphical and command line) in
+; ..\target\release.
 ;
 ; The installer is per-user (no administrator rights, installs below
 ; %LOCALAPPDATA%\Programs), which also keeps unsigned-binary friction low.
@@ -25,6 +26,10 @@ AppVersion={#AppVersion}
 AppPublisher=roemer2201
 AppPublisherURL=https://github.com/roemer2201/audio-multiplexer
 AppSupportURL=https://github.com/roemer2201/audio-multiplexer/issues
+; Held by every running process (RUNNING_MUTEX in src/instance.rs). Without
+; it Uninstall reports success, but leaves the running executable behind.
+; Silent runs stop with a nonzero exit code while the application is running.
+AppMutex=audio-multiplexer-running
 DefaultDirName={autopf}\audio-multiplexer
 DefaultGroupName=audio-multiplexer
 DisableProgramGroupPage=yes
@@ -49,6 +54,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
 
 [Files]
 Source: "..\target\release\audio-multiplexer.exe"; DestDir: "{app}"; \
+    Flags: ignoreversion
+Source: "..\target\release\audio-multiplexer-cli.exe"; DestDir: "{app}"; \
     Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

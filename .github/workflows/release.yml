@@ -5,40 +5,28 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
-
-env:
-  CARGO_TERM_COLOR: always
+  contents: read
 
 jobs:
+  package:
+    uses: ./.github/workflows/package.yml
+    with:
+      tag: ${{ github.ref_name }}
+
   release:
-    name: Build and draft release
-    runs-on: windows-latest
+    name: Draft release
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v6
-      - name: Install stable Rust toolchain
-        run: rustup toolchain install stable --profile minimal
-      - name: Build
-        run: cargo build --locked --release
-      - name: Test
-        run: cargo test --locked --release
-      - name: Package portable zip
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/audio-multiplexer.exe dist/
-          Copy-Item README.md,LICENSE dist/
-          Compress-Archive -Path dist/* -DestinationPath "audio-multiplexer-$env:GITHUB_REF_NAME-windows-x64.zip"
-      - name: Build installer (Inno Setup, preinstalled on windows-latest)
-        shell: pwsh
-        run: |
-          $version = $env:GITHUB_REF_NAME.Substring(1)
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=$version installer\setup.iss
-      - name: Draft GitHub release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/download-artifact@v7
         with:
-          files: |
-            audio-multiplexer-*.zip
-            installer/Output/audio-multiplexer-setup-*.exe
+          name: packages
+          path: packages
+      - name: Draft GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: packages/**/*.*
           draft: true
           generate_release_notes: true

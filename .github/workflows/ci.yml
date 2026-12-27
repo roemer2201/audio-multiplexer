@@ -26,3 +26,6 @@ jobs:
         run: cargo build --locked --all-targets
       - name: Test
         run: cargo test --locked
+
+  package:
+    uses: ./.github/workflows/package.yml

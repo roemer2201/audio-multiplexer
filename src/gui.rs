@@ -4,25 +4,39 @@
 //! handle/volume interface; no audio calls happen on the UI thread. Config
 //! changes are saved to %APPDATA% with a short debounce.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use eframe::egui;
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::{HSTRING, w};
 
 use crate::com::ComGuard;
 use crate::config::{self, Config, TargetConfig};
 use crate::devices::{self, DeviceInfo};
-use crate::engine::{self, EngineHandle, Target, Volume};
+use crate::engine::{self, EngineHandle, EngineState, Target, Volume};
 use crate::hotplug::HotplugWatcher;
+use crate::icon;
+use crate::instance::GuiInstance;
+use crate::recovery::{Retry, due_outputs};
 use crate::session::{DeviceChange, RunIntent};
+use crate::tray::{Tray, TrayCommand};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
-const REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Interval of the device and engine checks, which also refresh the status.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-pub fn run_gui() -> Result<()> {
+pub fn run_gui(instance: GuiInstance) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(egui::IconData {
+                rgba: icon::rgba(),
+                width: icon::SIZE,
+                height: icon::SIZE,
+            })
             .with_inner_size([560.0, 560.0])
             .with_min_inner_size([420.0, 320.0]),
         ..Default::default()
@@ -30,9 +44,51 @@ pub fn run_gui() -> Result<()> {
     eframe::run_native(
         "Audio Multiplexer",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()) as Box<dyn eframe::App>)),
+        Box::new(move |cc| Ok(Box::new(App::new(instance, &cc.egui_ctx)) as Box<dyn eframe::App>)),
     )
     .map_err(|e| anyhow!("GUI failed: {e}"))
+}
+
+/// Reports a fatal startup error; the windowed executable has no stderr.
+pub fn show_error(message: &str) {
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("Audio Multiplexer"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// Restores the window and brings it to the front.
+fn show_window(ctx: &egui::Context) {
+    for command in [
+        egui::ViewportCommand::Visible(true),
+        egui::ViewportCommand::Minimized(false),
+        egui::ViewportCommand::Focus,
+    ] {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, command);
+    }
+}
+
+/// Removes the window from the desktop and the taskbar. It stays minimized
+/// while it is hidden, because eframe does not paint minimized windows.
+fn hide_window(ctx: &egui::Context) {
+    for command in [
+        egui::ViewportCommand::Minimized(true),
+        egui::ViewportCommand::Visible(false),
+    ] {
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, command);
+    }
+}
+
+/// Suffix for an error message while a restart is scheduled.
+fn next_attempt(retry: &Retry) -> String {
+    retry
+        .remaining(Instant::now())
+        .map(|wait| format!(" (next attempt in {} s)", wait.as_millis().div_ceil(1000)))
+        .unwrap_or_default()
 }
 
 struct RunningEngine {
@@ -57,9 +113,33 @@ impl RunningEngine {
             .position(|id| id == device_id)
             .map(|index| &self.handle.stats()[index])
     }
+
+    /// Updates the lookup tables after output workers were added or removed.
+    fn sync_targets(&mut self, targets: &[Target]) {
+        // An active output can be missing in `targets` while its device is
+        // gone, so keep the volumes known so far.
+        let mut known: HashMap<String, Arc<Volume>> = self
+            .target_ids
+            .drain(..)
+            .zip(self.volumes.drain(..))
+            .collect();
+        known.extend(
+            targets
+                .iter()
+                .map(|t| (t.id.clone(), Arc::clone(&t.volume))),
+        );
+        self.target_ids = self.handle.target_ids();
+        self.volumes = self
+            .target_ids
+            .iter()
+            .map(|id| Arc::clone(&known[id]))
+            .collect();
+    }
 }
 
 struct App {
+    /// Released after `drop` has stopped the engine.
+    _instance: GuiInstance,
     /// Keeps COM alive on the UI thread for enumeration and the watcher.
     _com: Option<ComGuard>,
     devices: Vec<DeviceInfo>,
@@ -67,18 +147,36 @@ struct App {
     dirty_since: Option<Instant>,
     engine: Option<RunningEngine>,
     run_intent: RunIntent,
+    /// Restart schedule while the engine should run but does not.
+    source_retry: Retry,
+    /// Restart schedules of configured outputs, including missing workers.
+    target_retries: HashMap<String, Retry>,
     retired_engines: Vec<EngineHandle>,
     watcher: Option<HotplugWatcher>,
-    /// A device change whose re-enumeration failed; retried every frame,
-    /// because the watcher notifications were already drained.
+    /// None if the icon could not be created; the window is never hidden then.
+    tray: Option<Tray>,
+    /// Hide the window in the first pass. eframe shows it unconditionally
+    /// after the first frame, so it cannot be created hidden.
+    hide_at_start: bool,
+    show_requested: Arc<AtomicBool>,
+    was_minimized: bool,
+    /// Keep a failed enumeration pending, but never retry at frame rate.
+    enumeration_retry: Retry,
     device_change_pending: bool,
     last_error: Option<String>,
-    /// Set when the engine stopped on its own (source failed/removed).
+    /// Why the engine is currently not running although it should.
     engine_notice: Option<String>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(mut instance: GuiInstance, ctx: &egui::Context) -> Self {
+        let show_requested = Arc::new(AtomicBool::new(false));
+        let show = Arc::clone(&show_requested);
+        let wake = ctx.clone();
+        instance.on_show_request(move || {
+            show.store(true, Ordering::Relaxed);
+            wake.request_repaint();
+        });
         let mut last_error = None;
         let com = match ComGuard::new() {
             Ok(guard) => Some(guard),
@@ -88,7 +186,10 @@ impl App {
             }
         };
         let config = config::load().unwrap_or_else(|err| {
-            last_error = Some(format!("config not loaded: {err:#}"));
+            last_error = Some(format!(
+                "config not loaded; the next change keeps it as {}: {err:#}",
+                config::INVALID_NAME
+            ));
             Config::default()
         });
         let watcher = match HotplugWatcher::new() {
@@ -98,15 +199,31 @@ impl App {
                 None
             }
         };
+        let tray = match Tray::new(ctx) {
+            Ok(tray) => Some(tray),
+            Err(err) => {
+                last_error = Some(format!("tray icon unavailable: {err:#}"));
+                None
+            }
+        };
+        let hide_at_start = config.start_in_tray && tray.is_some();
         let mut app = Self {
+            _instance: instance,
             _com: com,
             devices: Vec::new(),
             config,
             dirty_since: None,
             engine: None,
             run_intent: RunIntent::default(),
+            source_retry: Retry::default(),
+            target_retries: HashMap::new(),
             retired_engines: Vec::new(),
             watcher,
+            tray,
+            hide_at_start,
+            show_requested,
+            was_minimized: false,
+            enumeration_retry: Retry::default(),
             device_change_pending: false,
             last_error,
             engine_notice: None,
@@ -174,13 +291,16 @@ impl App {
     }
 
     fn start_engine(&mut self) {
+        if self.device_change_pending {
+            self.engine_notice = Some("waiting for the device list".into());
+            return;
+        }
         self.engine_notice = None;
         let source = match self.effective_source() {
             Some(device) => device.clone(),
             None => {
-                self.run_intent.stop();
-                self.last_error =
-                    Some("source device is not connected (or no default device)".to_string());
+                self.engine_notice =
+                    Some("waiting for the source device (not connected)".to_string());
                 return;
             }
         };
@@ -206,10 +326,7 @@ impl App {
                     volumes: targets.iter().map(|t| Arc::clone(&t.volume)).collect(),
                 });
             }
-            Err(err) => {
-                self.run_intent.stop();
-                self.last_error = Some(format!("engine start failed: {err:#}"));
-            }
+            Err(err) => self.last_error = Some(format!("engine start failed: {err:#}")),
         }
     }
 
@@ -243,11 +360,13 @@ impl App {
 
     fn request_start(&mut self) {
         self.run_intent.start();
+        self.source_retry = Retry::default();
         self.start_engine();
     }
 
     fn request_stop(&mut self) {
         self.run_intent.stop();
+        self.target_retries.clear();
         self.engine_notice = None;
         self.stop_engine();
     }
@@ -273,20 +392,7 @@ impl App {
         if let Err(err) = running.handle.reconcile_targets(&targets) {
             self.last_error = Some(format!("target change failed: {err:#}"));
         }
-        running.target_ids = running.handle.target_ids();
-        running.volumes = running
-            .target_ids
-            .iter()
-            .map(|id| {
-                Arc::clone(
-                    &targets
-                        .iter()
-                        .find(|t| &t.id == id)
-                        .expect("active target configured")
-                        .volume,
-                )
-            })
-            .collect();
+        running.sync_targets(&targets);
         self.engine_notice = if running.target_ids.is_empty() {
             Some("waiting for configured target devices".to_string())
         } else {
@@ -303,9 +409,9 @@ impl App {
         let mut index = 0;
         while index < self.retired_engines.len() {
             if self.retired_engines[index].is_finished() {
-                if let Err(error) = self.retired_engines.swap_remove(index).stop() {
-                    self.engine_notice = Some(format!("engine stopped: {error:#}"));
-                }
+                // The outcome was reported when the engine failed. A late
+                // report could contradict an engine that recovered already.
+                let _ = self.retired_engines.swap_remove(index).stop();
             } else {
                 index += 1;
             }
@@ -334,20 +440,107 @@ impl App {
     }
 
     /// Detects an engine that stopped on its own (source failure/removal).
+    /// The run intent stays, so `retry_failed` starts it again.
     fn poll_engine_health(&mut self) {
-        let died = self
-            .engine
-            .as_ref()
-            .is_some_and(|running| !running.handle.is_running());
-        if died {
-            let error = self
-                .engine
-                .as_ref()
-                .and_then(|e| e.handle.failure())
-                .unwrap_or_else(|| "the source stopped".into());
-            self.run_intent.stop();
-            self.stop_engine();
-            self.engine_notice = Some(format!("engine stopped: {error}"));
+        let Some(running) = &self.engine else {
+            return;
+        };
+        if running.handle.is_running() {
+            return;
+        }
+        let error = running
+            .handle
+            .failure()
+            .unwrap_or_else(|| "the source stopped".into());
+        self.stop_engine();
+        self.engine_notice = Some(format!("source failed: {error}"));
+    }
+
+    /// Restarts a dead engine and failed outputs with growing delays until
+    /// they work again or the user presses Stop. Device notifications trigger
+    /// an immediate attempt through `reconcile_after_device_change`.
+    fn retry_failed(&mut self, now: Instant) {
+        let down = self.run_intent.requested() && self.engine.is_none();
+        if self.device_change_pending {
+            // The pending enumeration owns the next attempt. Do not start
+            // against a stale default endpoint or sample rate.
+            return;
+        }
+        if self.source_retry.poll(down, now) && self.refresh_devices() {
+            self.start_engine();
+        }
+
+        let Some(running) = &self.engine else {
+            self.target_retries.clear();
+            return;
+        };
+        let due = due_outputs(
+            &mut self.target_retries,
+            &self.config,
+            &running.source_id,
+            |id| {
+                running
+                    .stats_for(id)
+                    .is_some_and(|s| s.state() != EngineState::Failed)
+            },
+            now,
+        );
+        if due.is_empty() {
+            return;
+        }
+        if due.iter().any(|id| {
+            running.stats_for(id).is_none() || !self.devices.iter().any(|device| &device.id == id)
+        }) {
+            // A replug notification can arrive before activation succeeds.
+            // Re-discover absent outputs even if no more events arrive.
+            let capturing = running.source_id.clone();
+            if !self.refresh_devices() {
+                return;
+            }
+            if self.effective_source().map(|d| &d.id) != Some(&capturing) {
+                self.restart_engine_if_running();
+                return;
+            }
+        }
+        self.restart_targets(&due);
+    }
+
+    fn restart_targets(&mut self, ids: &[String]) {
+        let targets = self.configured_targets();
+        let Some(running) = &mut self.engine else {
+            return;
+        };
+        for target in targets.iter().filter(|t| ids.contains(&t.id)) {
+            if let Err(err) = running.handle.restart_target(target) {
+                self.last_error = Some(format!("target restart failed: {err:#}"));
+            }
+        }
+        running.sync_targets(&targets);
+        if !running.target_ids.is_empty() {
+            self.engine_notice = None;
+        }
+    }
+
+    /// Short state for the header.
+    fn status(&self) -> &'static str {
+        if !self.run_intent.requested() {
+            return "stopped";
+        }
+        match &self.engine {
+            Some(running) if running.target_ids.is_empty() => "waiting for targets",
+            Some(running)
+                if running
+                    .handle
+                    .stats()
+                    .iter()
+                    .all(|s| s.state() == EngineState::Failed) =>
+            {
+                "reconnecting"
+            }
+            Some(_) => "running",
+            None if self.effective_source().is_none() => "waiting for source",
+            None if self.desired_target_ids().is_empty() => "waiting for targets",
+            None => "reconnecting",
         }
     }
 
@@ -378,6 +571,55 @@ impl App {
         {
             volume.set_percent(percent);
         }
+    }
+
+    /// Runs the commands of the tray menu and hides a minimized window.
+    fn update_tray(&mut self, ctx: &egui::Context) {
+        let mut show = self.show_requested.swap(false, Ordering::Relaxed);
+        while let Some(command) = self.tray.as_ref().and_then(Tray::next_command) {
+            match command {
+                TrayCommand::ShowWindow => show = true,
+                TrayCommand::ToggleEngine if self.run_intent.requested() => self.request_stop(),
+                TrayCommand::ToggleEngine => self.request_start(),
+                TrayCommand::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+        // A second launch or tray click wins even on the first frame or
+        // when a minimize event arrives in the same pass.
+        if show {
+            show_window(ctx);
+        }
+        let requested = self.run_intent.requested();
+        let status = self.status();
+        let Some(tray) = &mut self.tray else {
+            return;
+        };
+        // React only to the transition: a window that is about to be shown
+        // still counts as minimized in this pass.
+        let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        let just_minimized = minimized && !self.was_minimized;
+        self.was_minimized = minimized;
+        let hide = (std::mem::take(&mut self.hide_at_start)
+            || (just_minimized && self.config.minimize_to_tray))
+            && !show;
+        let registered = tray.set_state(requested, status, hide);
+        if hide && registered {
+            hide_window(ctx);
+        } else if hide {
+            self.last_error = Some("Tray icon unavailable; keeping the window accessible.".into());
+        }
+    }
+
+    fn settings_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(self.tray.is_some(), |ui| {
+            ui.horizontal(|ui| {
+                let minimize = ui.checkbox(&mut self.config.minimize_to_tray, "Minimize to tray");
+                let start = ui.checkbox(&mut self.config.start_in_tray, "Start minimized in tray");
+                if minimize.changed() || start.changed() {
+                    self.mark_dirty();
+                }
+            });
+        });
     }
 
     fn source_section(&mut self, ui: &mut egui::Ui) {
@@ -464,6 +706,7 @@ impl App {
                     {
                         self.config.targets.retain(|t| t.id != target.id);
                         self.mark_dirty();
+                        self.reconcile_targets();
                     }
                 });
             });
@@ -502,22 +745,38 @@ impl App {
                 stats.overruns()
             ));
             if let Some(error) = stats.failure() {
-                ui.colored_label(egui::Color32::RED, error);
+                let next = self
+                    .target_retries
+                    .get(&device.id)
+                    .map(next_attempt)
+                    .unwrap_or_default();
+                ui.colored_label(egui::Color32::RED, format!("{error}{next}"));
             }
         }
     }
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Everything that must keep working without a visible window. eframe
+    /// calls `ui` only while the window is shown, but `logic` always; the
+    /// repaint request belongs here for the same reason.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.reap_stopped_engines();
+        // Before the device changes: never reconcile targets of a dead engine.
+        self.poll_engine_health();
         let notified = self.watcher.as_ref().is_some_and(|w| w.take_changes());
-        if notified || self.device_change_pending {
+        let now = Instant::now();
+        if notified || self.enumeration_retry.poll(self.device_change_pending, now) {
             self.reconcile_after_device_change();
         }
-        self.poll_engine_health();
+        self.retry_failed(now);
+        self.update_tray(ctx);
+        self.save_if_due(false);
+        ctx.request_repaint_after(POLL_INTERVAL);
+    }
 
-        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Audio Multiplexer");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -525,16 +784,13 @@ impl eframe::App for App {
                         if ui.button("Stop").clicked() {
                             self.request_stop();
                         }
-                        let label = if self
-                            .engine
-                            .as_ref()
-                            .is_some_and(|r| !r.target_ids.is_empty())
-                        {
-                            "running"
+                        let status = self.status();
+                        let color = if status == "running" {
+                            egui::Color32::from_rgb(64, 160, 64)
                         } else {
-                            "waiting for targets"
+                            egui::Color32::from_rgb(200, 150, 60)
                         };
-                        ui.colored_label(egui::Color32::from_rgb(64, 160, 64), label);
+                        ui.colored_label(color, status);
                     } else {
                         if ui.button("Start").clicked() {
                             self.request_start();
@@ -549,15 +805,16 @@ impl eframe::App for App {
             ui.separator();
 
             if let Some(error) = self.last_error.clone() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(egui::Color32::from_rgb(200, 80, 80), &error);
                     if ui.small_button("x").clicked() {
                         self.last_error = None;
                     }
                 });
             }
-            if let Some(notice) = self.engine_notice.clone() {
-                ui.horizontal(|ui| {
+            if let Some(mut notice) = self.engine_notice.clone() {
+                notice += &next_attempt(&self.source_retry);
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(egui::Color32::from_rgb(200, 150, 60), &notice);
                     if ui.small_button("x").clicked() {
                         self.engine_notice = None;
@@ -569,15 +826,12 @@ impl eframe::App for App {
             }
 
             self.source_section(ui);
+            self.settings_section(ui);
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.targets_section(ui);
             });
         });
-
-        self.save_if_due(false);
-        // Keep status lines and hotplug polling fresh.
-        ui.ctx().request_repaint_after(REPAINT_INTERVAL);
     }
 }
 

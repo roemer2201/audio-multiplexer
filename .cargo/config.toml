@@ -1,0 +1,5 @@
+# Link the C runtime statically. By default the executables need
+# VCRUNTIME140.dll, which a fresh Windows installation does not provide:
+# https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -10,8 +10,13 @@ stream to N user-selected real devices.
 
 ## Status
 
-Planning complete, architecture decided (2026-07-04). Implementation
-not started.
+Architecture decided 2026-07-04. The v1 feature scope below is
+implemented, including the tray. Open before v1.0.0: validation on real
+hardware (docs/drift.md) and the first release; there is none yet.
+
+Two executables share the library crate: audio-multiplexer.exe (windowed
+GUI, src/main.rs) and audio-multiplexer-cli.exe (console,
+src/bin/audio-multiplexer-cli.rs).
 
 ## Decisions (settled)
 

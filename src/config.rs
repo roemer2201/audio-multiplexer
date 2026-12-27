@@ -10,11 +10,20 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// `save` moves an unreadable config.toml to this name before replacing it.
+pub const INVALID_NAME: &str = "config.toml.invalid";
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     /// Endpoint ID of the loopback source; None means the default render
     /// device at engine start.
     pub source: Option<String>,
+    /// Hide a minimized window; it is reachable through the tray icon.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    /// Start with a hidden window, independent of `minimize_to_tray`.
+    #[serde(default)]
+    pub start_in_tray: bool,
     #[serde(default)]
     pub targets: Vec<TargetConfig>,
 }
@@ -54,8 +63,11 @@ pub fn config_path() -> Result<PathBuf> {
 
 /// Loads the config; a missing file yields the default (empty) config.
 pub fn load() -> Result<Config> {
-    let path = config_path()?;
-    let text = match fs::read_to_string(&path) {
+    load_from(&config_path()?)
+}
+
+fn load_from(path: &Path) -> Result<Config> {
+    let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
         Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
@@ -64,12 +76,21 @@ pub fn load() -> Result<Config> {
 }
 
 pub fn save(config: &Config) -> Result<()> {
-    let path = config_path()?;
+    save_to(&config_path()?, config)
+}
+
+fn save_to(path: &Path, config: &Config) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let text = toml::to_string_pretty(config).context("serializing config")?;
-    write_atomic(&path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
+    // `config` cannot contain the settings of a file that failed to load,
+    // for example after a typo in a manual edit. Do not destroy them.
+    if load_from(path).is_err() {
+        let kept = path.with_file_name(INVALID_NAME);
+        fs::rename(path, &kept).with_context(|| format!("renaming to {}", kept.display()))?;
+    }
+    write_atomic(path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Writes a sibling temporary file, flushes it, and renames it over `path`.
@@ -101,6 +122,8 @@ mod tests {
     fn roundtrip_preserves_all_fields() {
         let config = Config {
             source: Some("{id-source}".to_string()),
+            minimize_to_tray: true,
+            start_in_tray: true,
             targets: vec![TargetConfig {
                 id: "{id-a}".to_string(),
                 name: "Speakers".to_string(),
@@ -121,9 +144,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.source, None);
+        assert!(!parsed.minimize_to_tray);
+        assert!(!parsed.start_in_tray);
         assert_eq!(parsed.targets[0].volume, 100);
         assert_eq!(parsed.targets[0].delay_ms, 0);
         assert_eq!(parsed.targets[0].name, "");
+    }
+
+    #[test]
+    fn saving_keeps_an_unreadable_file_under_another_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "audio-multiplexer-invalid-config-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.toml");
+        let kept = dir.join(INVALID_NAME);
+        let config = Config::default();
+        save_to(&path, &config).unwrap();
+        save_to(&path, &config).unwrap();
+        assert!(!kept.exists());
+
+        fs::write(&path, "source = \"edited by hand\n").unwrap();
+        save_to(&path, &config).unwrap();
+        assert_eq!(load_from(&path).unwrap(), config);
+        assert_eq!(
+            fs::read_to_string(&kept).unwrap(),
+            "source = \"edited by hand\n"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rubato::Resampler;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
@@ -30,9 +30,13 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use crate::com::ComGuard;
 use crate::devices::{self, StreamSampleKind};
 use crate::engine::{DeviceStats, EngineState, Volume};
+use crate::recovery::{EventWatch, Timeout};
 use crate::resample::{self, CORRECTION_LIMIT};
 use crate::ring::{CHANNELS, ReadError, Reader};
 use crate::sync::{SyncBudget, latch_frames, pending_source_frames, played_frames};
+
+/// Longest wait for a device event before the stop flags are checked again.
+const EVENT_WAIT: Duration = Duration::from_millis(50);
 
 /// How often the drift controller updates the resampling ratio.
 const CONTROL_INTERVAL: Duration = Duration::from_millis(100);
@@ -145,11 +149,12 @@ pub fn run(params: RenderParams, mut reader: Reader, stop: Arc<AtomicBool>) -> R
     // Per-frame gain step so a full 0.0 -> 1.0 change takes GAIN_RAMP_SECONDS.
     let gain_step = 1.0 / (GAIN_RAMP_SECONDS * device_rate as f32);
     let mut current_gain = params.volume.gain();
+    let mut watch = EventWatch::new(EVENT_WAIT);
 
     while !stop.load(Ordering::Relaxed) && !params.engine_stop.load(Ordering::Relaxed) {
         // Device events may disappear on removal. Bound stop observation
         // even then; retired workers are joined only after completion.
-        let wait = unsafe { WaitForSingleObject(event.0, 50) };
+        let wait = unsafe { WaitForSingleObject(event.0, EVENT_WAIT.as_millis() as u32) };
         if stop.load(Ordering::Relaxed) || params.engine_stop.load(Ordering::Relaxed) {
             break;
         }
@@ -157,9 +162,19 @@ pub fn run(params: RenderParams, mut reader: Reader, stop: Arc<AtomicBool>) -> R
             return Err(windows::core::Error::from_thread()).context("waiting for render event");
         }
         if wait != WAIT_OBJECT_0 {
-            // Timeout; loop to re-check the stop flag.
+            match watch.timed_out() {
+                Timeout::KeepWaiting => {}
+                // An invalidated stream no longer signals, but its methods
+                // fail with the reason.
+                Timeout::Probe => {
+                    unsafe { handle.client.GetCurrentPadding() }
+                        .context("target device stopped responding")?;
+                }
+                Timeout::Stalled => bail!("target device no longer requests audio data"),
+            }
             continue;
         }
+        watch.signaled();
         let padding = unsafe { handle.client.GetCurrentPadding()? };
         let played = read_played_frames(&clock, clock_frequency, device_rate, qpc_frequency)?;
         // If WASAPI inserted silence after an endpoint starvation, account
